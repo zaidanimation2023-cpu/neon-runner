@@ -1,0 +1,338 @@
+
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>زيد يركض - Zaid Runs</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Tajawal:wght@400;700;900&display=swap');
+        body { margin: 0; overflow: hidden; background-color: #f0f9ff; font-family: 'Tajawal', sans-serif; user-select: none; }
+        canvas { display: block; }
+        .game-overlay { pointer-events: none; }
+        .game-overlay * { pointer-events: auto; }
+        @keyframes float { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-10px); } }
+        .float-anim { animation: float 3s ease-in-out infinite; }
+        .btn-shadow { border-bottom: 6px solid rgba(0,0,0,0.2); transition: all 0.1s; }
+        .btn-shadow:active { border-bottom-width: 0; transform: translateY(4px); }
+    </style>
+<link rel="stylesheet" href="/index.css">
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="module">
+        import React from 'https://esm.sh/react@19.0.0';
+        import ReactDOM from 'https://esm.sh/react-dom@19.0.0/client';
+        import * as THREE from 'https://esm.sh/three@0.170.0';
+        import htm from 'https://esm.sh/htm@3.1.1';
+
+        const html = htm.bind(React.createElement);
+
+        // --- الإعدادات والأنواع ---
+        const Lane = { LEFT: -1, CENTER: 0, RIGHT: 1 };
+        const LANE_WIDTH = 2.5;
+        const SPAWN_DISTANCE = 30;
+        const INITIAL_SPEED = 0.25;
+
+        const CHAR_GRIDS = {
+            'Alif': [[0,1,0],[0,1,0],[0,1,0],[0,1,0],[0,1,0]],
+            'Ba': [[1,0,0,0,1],[1,1,1,1,1],[0,0,0,0,0],[0,0,1,0,0]],
+            'Jeem': [[1,1,1,1,1],[0,0,0,1,0],[0,1,1,1,0],[0,0,0,1,0],[1,1,1,1,1]],
+            'Dal': [[0,1,1],[0,1,0],[0,1,0],[1,1,1]],
+            'Ra': [[1,1,0],[0,1,0],[0,1,0],[0,1,1]],
+            'Seen': [[1,0,1,0,1],[1,1,1,1,1],[0,0,0,0,1],[1,1,1,1,1]]
+        };
+
+        // --- مدير الأصوات (Web Audio API) ---
+        class SoundManager {
+            constructor() { this.ctx = null; }
+            init() { if (!this.ctx) this.ctx = new (window.AudioContext || window.webkitAudioContext)(); }
+            play(freq1, freq2, type, duration, vol) {
+                if (!this.ctx) return;
+                const osc = this.ctx.createOscillator();
+                const gain = this.ctx.createGain();
+                osc.type = type;
+                osc.frequency.setValueAtTime(freq1, this.ctx.currentTime);
+                if (freq2) osc.frequency.exponentialRampToValueAtTime(freq2, this.ctx.currentTime + duration);
+                gain.gain.setValueAtTime(vol, this.ctx.currentTime);
+                gain.gain.exponentialRampToValueAtTime(0.01, this.ctx.currentTime + duration);
+                osc.connect(gain); gain.connect(this.ctx.destination);
+                osc.start(); osc.stop(this.ctx.currentTime + duration);
+            }
+            playCoin() { this.play(800, 1200, 'triangle', 0.1, 0.1); }
+            playJump() { this.play(200, 600, 'sine', 0.2, 0.1); }
+            playCrash() { this.play(100, 10, 'sawtooth', 0.5, 0.2); }
+        }
+        const sound = new SoundManager();
+
+        // --- محرك اللعبة الثلاثي الأبعاد ---
+        const GameEngine = ({ active, onScoreUpdate, onGameOver }) => {
+            const containerRef = React.useRef(null);
+            const requestRef = React.useRef(null);
+            const touchStart = React.useRef(null);
+            
+            const state = React.useRef({
+                score: 0, speed: INITIAL_SPEED, currentLane: Lane.CENTER,
+                targetX: 0, isJumping: false, jumpVel: 0, dist: 0, 
+                lastSpawnZ: 0, activeObjects: [], groundTiles: []
+            });
+
+            const scene = React.useRef(new THREE.Scene());
+            const camera = React.useRef(new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.1, 1000));
+            const renderer = React.useRef(null);
+            const player = React.useRef(null);
+
+            const createVoxelChar = (charName, color) => {
+                const group = new THREE.Group();
+                const grid = CHAR_GRIDS[charName] || CHAR_GRIDS['Alif'];
+                const boxGeo = new THREE.BoxGeometry(0.8, 0.8, 0.8);
+                const mat = new THREE.MeshStandardMaterial({ color, roughness: 0.4 });
+                grid.forEach((row, y) => row.forEach((v, x) => {
+                    if (v) {
+                        const b = new THREE.Mesh(boxGeo, mat);
+                        b.position.set(x - row.length / 2, grid.length - y, 0);
+                        group.add(b);
+                    }
+                }));
+                return group;
+            };
+
+            React.useEffect(() => {
+                if (!containerRef.current) return;
+                const s = scene.current;
+                s.background = new THREE.Color(0xd0f0ff);
+                s.fog = new THREE.FogExp2(0xd0f0ff, 0.01);
+
+                const r = new THREE.WebGLRenderer({ antialias: true });
+                r.setSize(window.innerWidth, window.innerHeight);
+                r.setPixelRatio(window.devicePixelRatio);
+                containerRef.current.appendChild(r.domElement);
+                renderer.current = r;
+
+                camera.current.position.set(0, 5, 10);
+                camera.current.lookAt(0, 2, -5);
+
+                s.add(new THREE.AmbientLight(0xffffff, 0.7));
+                const sun = new THREE.DirectionalLight(0xffffff, 1.2);
+                sun.position.set(10, 20, 10);
+                s.add(sun);
+
+                // زيد (اللاعب)
+                const pg = new THREE.Group();
+                const head = new THREE.Mesh(new THREE.BoxGeometry(1,1,1), new THREE.MeshStandardMaterial({color: 0xffdbac}));
+                head.position.y = 1.6; pg.add(head);
+                const shirt = new THREE.Mesh(new THREE.BoxGeometry(0.9, 1, 0.6), new THREE.MeshStandardMaterial({color: 0x3b82f6}));
+                shirt.position.y = 0.8; pg.add(shirt);
+                player.current = pg; s.add(pg);
+
+                // الأرضية
+                const createTile = (z) => {
+                    const g = new THREE.Group();
+                    const grass = new THREE.Mesh(new THREE.PlaneGeometry(80, 50), new THREE.MeshStandardMaterial({color: 0x86efac}));
+                    grass.rotation.x = -Math.PI/2; g.add(grass);
+                    const road = new THREE.Mesh(new THREE.PlaneGeometry(12, 50), new THREE.MeshStandardMaterial({color: 0x475569}));
+                    road.rotation.x = -Math.PI/2; road.position.y = 0.02; g.add(road);
+                    
+                    const chars = Object.keys(CHAR_GRIDS);
+                    for(let i=0; i<4; i++) {
+                        const side = i%2===0 ? 1 : -1;
+                        const vchar = createVoxelChar(chars[Math.floor(Math.random()*chars.length)], 0xfacc15);
+                        vchar.position.set(side * 12, 0, -20 + i*15);
+                        vchar.scale.set(1.5, 1.5, 1.5);
+                        g.add(vchar);
+                    }
+                    g.position.z = z; s.add(g); return g;
+                };
+                state.current.groundTiles = [createTile(0), createTile(-50), createTile(-100)];
+
+                const onResize = () => {
+                    camera.current.aspect = window.innerWidth / window.innerHeight;
+                    camera.current.updateProjectionMatrix();
+                    r.setSize(window.innerWidth, window.innerHeight);
+                };
+                window.addEventListener('resize', onResize);
+                return () => window.removeEventListener('resize', onResize);
+            }, []);
+
+            const spawn = React.useCallback(() => {
+                const s = state.current;
+                const lane = [Lane.LEFT, Lane.CENTER, Lane.RIGHT][Math.floor(Math.random()*3)];
+                const isCoin = Math.random() < 0.6;
+                let mesh;
+                if (isCoin) {
+                    mesh = new THREE.Mesh(new THREE.TorusGeometry(0.4, 0.1, 8, 16), new THREE.MeshStandardMaterial({color: 0xffd700, emissive: 0xaa8800}));
+                    mesh.position.set(lane * LANE_WIDTH, 1.5, -120);
+                } else {
+                    mesh = new THREE.Mesh(new THREE.BoxGeometry(2, 1.2, 1), new THREE.MeshStandardMaterial({color: 0xef4444}));
+                    mesh.position.set(lane * LANE_WIDTH, 0.6, -120);
+                }
+                scene.current.add(mesh);
+                s.activeObjects.push({ mesh, type: isCoin ? 'COIN' : 'OBSTACLE', lane, z: -120 });
+            }, []);
+
+            const update = React.useCallback(() => {
+                if (!active) return;
+                const s = state.current;
+                const p = player.current;
+
+                p.position.x = THREE.MathUtils.lerp(p.position.x, s.targetX, 0.15);
+                if (s.isJumping) {
+                    p.position.y += s.jumpVel; s.jumpVel -= 0.012;
+                    if (p.position.y <= 0) { p.position.y = 0; s.isJumping = false; }
+                }
+
+                s.dist += s.speed;
+                s.groundTiles.forEach(t => {
+                    t.position.z += s.speed;
+                    if (t.position.z > 50) t.position.z -= 150;
+                });
+
+                if (s.dist - s.lastSpawnZ > SPAWN_DISTANCE) { spawn(); s.lastSpawnZ = s.dist; }
+                if (s.dist % 1000 < s.speed) s.speed += 0.005;
+
+                for (let i = s.activeObjects.length - 1; i >= 0; i--) {
+                    const obj = s.activeObjects[i];
+                    obj.mesh.position.z += s.speed;
+                    if (obj.type === 'COIN') obj.mesh.rotation.y += 0.05;
+
+                    if (obj.mesh.position.z > 15) {
+                        scene.current.remove(obj.mesh); s.activeObjects.splice(i, 1);
+                        continue;
+                    }
+
+                    const dx = Math.abs(p.position.x - (obj.lane * LANE_WIDTH));
+                    const dz = Math.abs(p.position.z - obj.mesh.position.z);
+                    if (dx < 1.0 && dz < 1.2) {
+                        if (obj.type === 'COIN') {
+                            s.score += 10; onScoreUpdate(s.score); sound.playCoin();
+                            scene.current.remove(obj.mesh); s.activeObjects.splice(i, 1);
+                        } else if (p.position.y < 0.8) {
+                            sound.playCrash(); onGameOver(s.score);
+                        }
+                    }
+                }
+
+                renderer.current.render(scene.current, camera.current);
+                requestRef.current = requestAnimationFrame(update);
+            }, [active, spawn, onScoreUpdate, onGameOver]);
+
+            React.useEffect(() => {
+                if (active) {
+                    const s = state.current;
+                    s.score = 0; s.speed = INITIAL_SPEED; s.dist = 0; s.lastSpawnZ = 0;
+                    s.activeObjects.forEach(o => scene.current.remove(o.mesh));
+                    s.activeObjects = [];
+                    requestRef.current = requestAnimationFrame(update);
+                }
+                return () => cancelAnimationFrame(requestRef.current);
+            }, [active, update]);
+
+            React.useEffect(() => {
+                const handleKey = (e) => {
+                    if (!active) return;
+                    sound.init();
+                    const s = state.current;
+                    if (e.key === 'ArrowLeft') { s.currentLane = Math.max(-1, s.currentLane-1); s.targetX = s.currentLane * LANE_WIDTH; }
+                    if (e.key === 'ArrowRight') { s.currentLane = Math.min(1, s.currentLane+1); s.targetX = s.currentLane * LANE_WIDTH; }
+                    if ((e.key === 'ArrowUp' || e.key === ' ') && !s.isJumping) { s.isJumping = true; s.jumpVel = 0.25; sound.playJump(); }
+                };
+                const onTouchStart = (e) => { touchStart.current = { x: e.touches[0].clientX, y: e.touches[0].clientY }; sound.init(); };
+                const onTouchEnd = (e) => {
+                    if (!touchStart.current || !active) return;
+                    const dx = e.changedTouches[0].clientX - touchStart.current.x;
+                    const dy = e.changedTouches[0].clientY - touchStart.current.y;
+                    const s = state.current;
+                    if (Math.abs(dx) > Math.abs(dy)) {
+                        if (dx > 30) { s.currentLane = Math.min(1, s.currentLane+1); s.targetX = s.currentLane * LANE_WIDTH; }
+                        else if (dx < -30) { s.currentLane = Math.max(-1, s.currentLane-1); s.targetX = s.currentLane * LANE_WIDTH; }
+                    } else if (dy < -30 && !s.isJumping) {
+                        s.isJumping = true; s.jumpVel = 0.25; sound.playJump();
+                    }
+                };
+                window.addEventListener('keydown', handleKey);
+                window.addEventListener('touchstart', onTouchStart);
+                window.addEventListener('touchend', onTouchEnd);
+                return () => {
+                    window.removeEventListener('keydown', handleKey);
+                    window.removeEventListener('touchstart', onTouchStart);
+                    window.removeEventListener('touchend', onTouchEnd);
+                };
+            }, [active]);
+
+            return html`<div ref=${containerRef} class="w-full h-screen" />`;
+        };
+
+        // --- المكون الرئيسي للتطبيق ---
+        const App = () => {
+            const [score, setScore] = React.useState(0);
+            const [best, setBest] = React.useState(Number(localStorage.getItem('zaid-best') || 0));
+            const [gameState, setGameState] = React.useState('START'); // START, PLAYING, OVER
+
+            const start = () => { setScore(0); setGameState('PLAYING'); sound.init(); };
+            const gameOver = (final) => {
+                if (final > best) { setBest(final); localStorage.setItem('zaid-best', final); }
+                setGameState('OVER');
+            };
+
+            return html`
+                <div class="relative w-full h-screen overflow-hidden">
+                    <${GameEngine} active=${gameState === 'PLAYING'} onScoreUpdate=${setScore} onGameOver=${gameOver} />
+
+                    <!-- واجهة النتيجة -->
+                    <div class="absolute top-6 left-6 right-6 flex justify-between game-overlay">
+                        <div class="bg-white/90 backdrop-blur px-6 py-3 rounded-2xl shadow-xl border-b-4 border-blue-400">
+                            <div class="text-blue-500 text-[10px] font-black uppercase">النتيجة</div>
+                            <div class="text-3xl font-black text-slate-800">${score.toLocaleString()}</div>
+                        </div>
+                        <div class="bg-white/90 backdrop-blur px-6 py-3 rounded-2xl shadow-xl border-b-4 border-yellow-400">
+                            <div class="text-yellow-600 text-[10px] font-black uppercase">الأفضل</div>
+                            <div class="text-3xl font-black text-slate-800">${best.toLocaleString()}</div>
+                        </div>
+                    </div>
+
+                    <!-- شاشة البداية -->
+                    ${gameState === 'START' ? html`
+                        <div class="absolute inset-0 bg-blue-600/40 backdrop-blur-md flex flex-col items-center justify-center z-50">
+                            <div class="text-center float-anim mb-12">
+                                <h1 class="text-8xl md:text-9xl font-black text-white italic drop-shadow-2xl">زيد<span class="text-yellow-400"> يركض</span></h1>
+                                <p class="text-white text-xl font-bold bg-black/20 px-8 py-2 rounded-full inline-block mt-4">مغامرة الحروف العربية</p>
+                            </div>
+                            <button onClick=${start} class="bg-yellow-400 hover:bg-yellow-300 text-blue-900 text-4xl font-black px-16 py-6 rounded-full shadow-2xl transition-all active:scale-95 btn-shadow">
+                                ابدأ اللعب! 🏃‍♂️
+                            </button>
+                            <div class="mt-16 flex gap-12 text-white font-bold text-lg">
+                                <div class="flex flex-col items-center"><span>⬆️</span><span>قفز</span></div>
+                                <div class="flex flex-col items-center"><span>⬅️➡️</span><span>تحرك</span></div>
+                                <div class="flex flex-col items-center"><span>📱</span><span>اسحب</span></div>
+                            </div>
+                        </div>
+                    ` : null}
+
+                    <!-- شاشة النهاية -->
+                    ${gameState === 'OVER' ? html`
+                        <div class="absolute inset-0 bg-red-600/60 backdrop-blur-xl flex flex-col items-center justify-center z-50">
+                            <div class="bg-white p-12 rounded-[3rem] shadow-2xl text-center border-b-8 border-slate-200 animate-in zoom-in duration-300">
+                                <h2 class="text-6xl font-black text-slate-800 mb-2">انتهت اللعبة!</h2>
+                                <p class="text-slate-400 font-bold uppercase tracking-widest mb-8">لقد اصطدمت بحاجز</p>
+                                <div class="bg-blue-50 p-10 rounded-3xl mb-10 border-2 border-blue-100">
+                                    <span class="text-blue-500 text-sm font-black uppercase block mb-2">النتيجة النهائية</span>
+                                    <span class="text-8xl font-black text-slate-800">${score}</span>
+                                </div>
+                                <button onClick=${start} class="w-full bg-blue-600 hover:bg-blue-700 text-white text-3xl font-black py-6 rounded-full shadow-xl transition-all active:scale-95 btn-shadow">
+                                    حاول مجدداً 🔄
+                                </button>
+                            </div>
+                        </div>
+                    ` : null}
+                </div>
+            `;
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(React.createElement(App));
+    </script>
+<script type="module" src="/index.tsx"></script>
+</body>
+</html>
